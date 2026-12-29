@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serve every model in models/ from one llama-server (OpenAI-compatible). Models load on first use.
-# Run scripts/fetch-models.sh first. Then point a node at it: JETT_LOCAL=http://127.0.0.1:8080
+# docker-compose.yml runs it after scripts/fetch-models.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v llama-server >/dev/null \

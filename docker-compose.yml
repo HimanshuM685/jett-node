@@ -1,24 +1,44 @@
-# A node and its model server. Run scripts/fetch-models.sh and fill in .env first.
+# Fill in .env (see .env.example), then:   docker compose up -d --build
+# To update:                               git pull && docker compose up -d --build
 services:
+  # Downloads the models into ./models the first time (about 3 GB), checks them, and exits.
+  models:
+    build: .
+    image: jett-node
+    user: root                  # ./models belongs to you, not to the image's user
+    command: /jett/scripts/fetch-models.sh
+    environment:
+      JETT_MODELS: ${JETT_MODELS:-}
+    volumes:
+      - ./models:/jett/models
+
+  # Runs the models.
   llama:
     image: ghcr.io/ggml-org/llama.cpp:server
     restart: unless-stopped
-    entrypoint: ["bash", "/jett/scripts/llama.sh"]
+    depends_on:
+      models: { condition: service_completed_successfully }
+    entrypoint: [bash, /jett/scripts/llama.sh]
     environment:
       PATH: /app:/usr/local/bin:/usr/bin:/bin
-      LD_LIBRARY_PATH: /app # the image keeps llama-server's libraries next to it
+      LD_LIBRARY_PATH: /app     # the image keeps llama-server's libraries next to it
       LLAMA_HOST: 0.0.0.0
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
     volumes:
       - ./scripts/llama.sh:/jett/scripts/llama.sh:ro
       - ./models.json:/jett/models.json:ro
       - ./models:/jett/models:ro
+    healthcheck:
+      interval: 5s
 
+  # Connects to Jett and passes its jobs to the models.
   node:
     build: .
+    image: jett-node
     restart: unless-stopped
     init: true
-    depends_on: [llama]
+    depends_on:
+      llama: { condition: service_healthy }
     environment:
       JETT_COORDINATOR: ${JETT_COORDINATOR:?set it in .env}
       JETT_NODE_TOKEN: ${JETT_NODE_TOKEN:?set it in .env}

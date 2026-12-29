@@ -1,6 +1,6 @@
 //! Contributor node: dials out to the coordinator (works behind NAT), forwards jobs to a local
 //! OpenAI-compatible server (llama.cpp `llama-server`), which may serve several models.
-//! ponytail: non-streaming, no model download/attestation yet.
+//! ponytail: non-streaming, and nothing proves which model answered.
 mod proto;
 
 use futures_util::{SinkExt, StreamExt};
@@ -42,6 +42,10 @@ const ALLOWED_FIELDS: [&str; 16] = [
     "max_tokens",
     "stream",
 ];
+
+/// The coordinator pings every 20 seconds. After this long without hearing anything the connection is
+/// dead (the network changed, the computer slept), so give up on it and connect again.
+const SILENCE: Duration = Duration::from_secs(60);
 
 struct Cfg {
     coord: String,
@@ -153,7 +157,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     let tasks: Arc<Mutex<HashMap<String, AbortHandle>>> = Default::default();
 
     let result = async {
-        while let Some(m) = stream.next().await {
+        while let Some(m) = tokio::time::timeout(SILENCE, stream.next()).await.map_err(|_| "nothing heard for a minute")? {
             match m? {
                 Message::Text(t) => {
                     let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
