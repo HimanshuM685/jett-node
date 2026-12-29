@@ -1,0 +1,26 @@
+# A node and its model server. Run scripts/fetch-models.sh and fill in .env first.
+services:
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    entrypoint: ["bash", "/jett/scripts/llama.sh"]
+    environment:
+      PATH: /app:/usr/local/bin:/usr/bin:/bin
+      LLAMA_HOST: 0.0.0.0
+      JETT_CAPACITY: ${JETT_CAPACITY:-1}
+    volumes:
+      - ./scripts/llama.sh:/jett/scripts/llama.sh:ro
+      - ./models.json:/jett/models.json:ro
+      - ./models:/jett/models:ro
+
+  node:
+    build: .
+    restart: unless-stopped
+    init: true
+    depends_on: [llama]
+    environment:
+      JETT_COORDINATOR: ${JETT_COORDINATOR:?set it in .env}
+      JETT_NODE_TOKEN: ${JETT_NODE_TOKEN:?set it in .env}
+      JETT_MODELS: ${JETT_MODELS:-}
+      JETT_CAPACITY: ${JETT_CAPACITY:-1}
+      JETT_LOCAL: http://llama:8080
