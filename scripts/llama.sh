@@ -9,6 +9,9 @@ ls models/*.gguf >/dev/null 2>&1 || { echo "no models: run scripts/fetch-models.
 
 slots="${JETT_CAPACITY:-1}"
 context="$(grep -oE '"context": *[0-9]+' models.json | grep -oE '[0-9]+' | sort -n | tail -1)"
+# Keep websites open in a browser on this machine from using the server. A variable, not the
+# --cors-origins flag, because older llama-server builds exit on a flag they don't know.
+export LLAMA_ARG_CORS_ORIGINS="${LLAMA_ARG_CORS_ORIGINS:-localhost}"
 # The slots share the context, so each request gets the full size, plus room for the chat template.
 exec llama-server --models-dir models --models-max 0 --no-ui \
   --host "${LLAMA_HOST:-127.0.0.1}" --port "${LLAMA_PORT:-8080}" \

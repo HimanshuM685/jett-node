@@ -54,6 +54,8 @@ docker run -d --restart unless-stopped --name jett-node --network host \
   jett-node
 ```
 
+Leave the values in `.env` without quotes. `docker run` would send the quotes as part of your token, and the coordinator would refuse it with HTTP 401.
+
 `--network host` lets the container reach a server on `127.0.0.1` on Linux. With Docker Desktop, leave it out and use `http://host.docker.internal:8080` instead.
 
 ## Settings

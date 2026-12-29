@@ -21,6 +21,28 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
 
+/// The only request fields passed to the model server, whatever the coordinator sends.
+/// The coordinator's `FORWARDED_FIELDS` plus the two it sets itself: change both together, a field
+/// missing here is dropped silently.
+const ALLOWED_FIELDS: [&str; 16] = [
+    "messages",
+    "model",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "stop",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "repeat_penalty",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_tokens",
+    "stream",
+];
+
 struct Cfg {
     coord: String,
     local: String,
@@ -114,7 +136,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     println!("connected to {}, offering {}", cfg.coord, models.join(", "));
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::text(serde_json::to_string(&Hello {
-        models,
+        models: models.clone(),
         capacity: cfg.capacity,
     })?))
     .await?;
@@ -136,7 +158,11 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                 Message::Text(t) => {
                     let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
                     match serde_json::from_value::<ToNode>(v.clone()) {
-                        Ok(ToNode::Job(job)) => {
+                        Ok(ToNode::Job(mut job)) => {
+                            if let Err(e) = restrict(&mut job.body, &models) {
+                                let _ = out.send(encode(JobResult { id: job.id, ok: false, body: json!({"error": e}) }));
+                                continue;
+                            }
                             let (http, local, sem, out, tasks2) = (http.clone(), cfg.local.clone(), sem.clone(), out.clone(), tasks.clone());
                             let id = job.id.clone();
                             // Hold the lock across spawn+insert so the task can't remove its entry before it exists.
@@ -174,6 +200,17 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     }
     writer.abort();
     result
+}
+
+/// Refuse a model this node did not offer, and drop every field not in `ALLOWED_FIELDS`.
+fn restrict(body: &mut Value, offered: &[String]) -> Result<(), &'static str> {
+    let obj = body.as_object_mut().ok_or("body must be a JSON object")?;
+    let model = obj.get("model").and_then(Value::as_str);
+    if !model.is_some_and(|m| offered.iter().any(|o| o == m)) {
+        return Err("this node does not offer that model");
+    }
+    obj.retain(|k, _| ALLOWED_FIELDS.contains(&k.as_str()));
+    Ok(())
 }
 
 /// Serialize a result. An oversized one would make the coordinator drop this node, so fail it.
@@ -222,6 +259,23 @@ async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jobs_are_limited_to_offered_models_and_known_fields() {
+        let offered = ["a".to_string()];
+        let mut job = json!({"model": "a", "messages": [], "max_tokens": 5, "stream": false,
+                             "grammar": "x", "id_slot": 0, "lora": []});
+        assert!(restrict(&mut job, &offered).is_ok());
+        let want = json!({"model": "a", "messages": [], "max_tokens": 5, "stream": false});
+        assert_eq!(job, want);
+        for mut bad in [
+            json!({"model": "b"}),
+            json!({"model": 1}),
+            json!({}),
+            json!([]),
+        ] {
+            assert!(restrict(&mut bad, &offered).is_err(), "{bad}");
+        }
+    }
     #[test]
     fn oversized_result_becomes_a_small_failure() {
         let res = |n| JobResult {

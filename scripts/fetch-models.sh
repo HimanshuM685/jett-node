@@ -11,12 +11,18 @@ fetch() { # url sha256 file
     return
   fi
   echo "downloading $3"
-  curl -fSL --silent --show-error --retry 3 -C - -o "$3.part" "$1"
+  local job=
+  trap 'kill $job 2>/dev/null; exit 1' TERM
+  curl -fSL --silent --show-error --retry 3 -C - -o "$3.part" "$1" & job=$!
+  wait "$job"
   [ "$(sha "$3.part")" = "$2" ] || { rm -f "$3.part"; echo "$3: wrong SHA-256, download removed" >&2; return 1; }
   mv "$3.part" "$3"
 }
 
+# Background jobs ignore Ctrl-C, so stop them here.
 PIDS=()
+trap 'kill ${PIDS[@]+"${PIDS[@]}"} 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
 while IFS=$'\t' read -r url sum file; do
   fetch "$url" "$sum" "$file" & PIDS+=($!)
 done < <(python3 -c '
