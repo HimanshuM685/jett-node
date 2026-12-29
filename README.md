@@ -12,36 +12,33 @@ It keeps a WebSocket connection open to a Jett coordinator and passes each job t
 
 Sign in to the Jett web app and open "Run a node". Set the Stellar address you want to be paid at, then create a node token. The token is shown once. The page also shows the coordinator address to use.
 
-You need about 3 GB of disk for the three models, `python3` and `curl`. Then pick one of the two ways below.
-
-## Run it with Cargo
-
-You need Rust and [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp` on a Mac). On a Mac this is the faster way, because Docker there can't use the GPU.
-
-Download the models and start the model server:
+You need about 3 GB of disk for the three models, `python3` and `curl`. Then get the code and make your `.env`:
 
 ```bash
 git clone https://github.com/HimanshuM685/jett-node && cd jett-node
-./scripts/fetch-models.sh && ./scripts/llama.sh
+cp .env.example .env && chmod 600 .env
 ```
 
-In a second terminal, in the same folder, start the node:
+Open `.env` and fill in the two blanks, `JETT_COORDINATOR` and `JETT_NODE_TOKEN`. Then pick one of the two ways below. Both read the same `.env`.
+
+## Run it with Cargo
+
+You need [Rust](https://rustup.rs) and [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp` on a Mac). On a Mac this is the faster way, because Docker there can't use the GPU.
 
 ```bash
-JETT_COORDINATOR=wss://<jett-host>/node JETT_LOCAL=http://127.0.0.1:8080 \
-  JETT_NODE_TOKEN=<your token> cargo run --release
+./scripts/run.sh
 ```
 
-It prints `connected to ..., offering ...` when it's in. If the connection drops, it tries again every 3 seconds.
+It builds the node, downloads the models the first time, and starts the model server and the node. It prints `connected to ..., offering ...` when it's in. If the connection drops, it tries again every 3 seconds. Ctrl-C stops both.
+
+If you already have a model server, set `JETT_LOCAL` in `.env` to its address, for example `http://127.0.0.1:8080`. The script then starts only the node.
 
 ## Run it with Docker
 
 This runs the model server and the node together, on the CPU.
 
 ```bash
-git clone https://github.com/HimanshuM685/jett-node && cd jett-node
 ./scripts/fetch-models.sh
-cp .env.example .env && chmod 600 .env     # then fill in the two blanks
 docker compose up -d --build
 docker compose logs -f node
 ```
@@ -53,9 +50,7 @@ If you already have a model server, run only the node:
 ```bash
 docker build -t jett-node .
 docker run -d --restart unless-stopped --name jett-node --network host \
-  -e JETT_COORDINATOR=wss://<jett-host>/node \
-  -e JETT_NODE_TOKEN=<your token> \
-  -e JETT_LOCAL=http://127.0.0.1:8080 \
+  --env-file .env -e JETT_LOCAL=http://127.0.0.1:8080 \
   jett-node
 ```
 
@@ -63,17 +58,17 @@ docker run -d --restart unless-stopped --name jett-node --network host \
 
 ## Settings
 
-All of them are environment variables. Docker Compose reads them from `.env`.
+Put them in `.env`, or set them as environment variables, which win over `.env`.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `JETT_COORDINATOR` | none, required | The coordinator's WebSocket address, ending in `/node`. |
 | `JETT_NODE_TOKEN` | none, required | Your node token. Earnings go to the account that created it. |
-| `JETT_LOCAL` | none, required | Base URL of the model server. Docker Compose sets it. |
+| `JETT_LOCAL` | set for you | Base URL of the model server. `scripts/run.sh` and Docker Compose set it. If you start the node any other way, it's required. |
 | `JETT_MODELS` | everything the model server lists | Which models to offer, separated by commas. |
-| `JETT_CAPACITY` | `1` | How many jobs to take at once, 1 to 64. Set the same value for `scripts/llama.sh`. |
-| `LLAMA_HOST` | `127.0.0.1` | Where `scripts/llama.sh` listens. |
-| `LLAMA_PORT` | `8080` | Port for `scripts/llama.sh`. |
+| `JETT_CAPACITY` | `1` | How many jobs to take at once, 1 to 64. If you start `scripts/llama.sh` yourself, set the same value there. |
+| `LLAMA_HOST` | `127.0.0.1` | Where `scripts/llama.sh` listens when you start it yourself. |
+| `LLAMA_PORT` | `8080` | Port for the model server. Docker Compose ignores it. |
 
 Keep the token private. Anyone who has it can serve as your node and read the prompts sent to it. If it leaks, revoke it on the "Run a node" page.
 
@@ -97,6 +92,7 @@ What a node earns is in [Jett's README](https://github.com/HimanshuM685/jett#mod
 
 | Message | Cause and fix |
 |---|---|
+| `port 8080 is in use` | Another program has that port. Set `LLAMA_PORT` to a free one in `.env`. |
 | `coordinator refused the node: HTTP 401` | The token is unknown or revoked. Create a new one. |
 | `coordinator refused the node: HTTP 403` | Your account has no valid payout address. Set one on the "Run a node" page. |
 | `coordinator closed the connection` | The coordinator sells none of the models you offer. Compare with its `/v1/models`. |
@@ -115,7 +111,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 | `src/main.rs` | The node. |
 | `src/proto.rs` | The messages it exchanges with the coordinator. |
 | `models.json` | The models to download. |
-| `scripts/` | Model downloads and the model server. |
+| `scripts/` | `run.sh` runs everything; `fetch-models.sh` and `llama.sh` are its parts. |
 
 The protocol is described in [Jett's API docs](https://github.com/HimanshuM685/jett/blob/main/docs/API.md#ws-node-node-protocol). The coordinator has its own copy of `proto.rs`, so change both together. The `wire_format` test is the same in both repositories and fails if the JSON changes on one side.
 

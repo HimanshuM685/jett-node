@@ -6,6 +6,7 @@ services:
     entrypoint: ["bash", "/jett/scripts/llama.sh"]
     environment:
       PATH: /app:/usr/local/bin:/usr/bin:/bin
+      LD_LIBRARY_PATH: /app # the image keeps llama-server's libraries next to it
       LLAMA_HOST: 0.0.0.0
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
     volumes:
