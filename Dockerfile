@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home jett
 COPY --from=build /src/target/release/jett-node /usr/local/bin/
+COPY scripts/node.sh /usr/local/bin/
 WORKDIR /jett
 USER jett
-CMD ["jett-node"]
+CMD ["node.sh"]

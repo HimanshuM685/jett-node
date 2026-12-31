@@ -8,9 +8,15 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
-use tokio::{process::Command, sync::watch, time::Instant};
+use tokio::{
+    process::Command,
+    sync::{watch, Semaphore},
+    task::JoinSet,
+    time::{interval_at, Instant, MissedTickBehavior},
+};
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// After something that trying again right away won't fix.
@@ -25,17 +31,22 @@ const SPARE_DISK: u64 = 1 << 30;
 const MIN_CONTEXT: u64 = 2048;
 /// What the chat template adds to a call, which the coordinator doesn't count.
 const TEMPLATE_TOKENS: u64 = 256;
-/// Calls up to this long are taken without testing how fast the computer reads.
+/// The longest call to take on a processor.
 pub const SHORT_CONTEXT: u64 = 32_768;
+/// Calls up to this long are taken however slowly the computer reads: they are mostly answer.
+const ANY_SPEED: u64 = 4096;
 /// How many tokens the test reads.
 const TEST_TOKENS: usize = 4096;
 /// The coordinator waits one second per this many tokens: `READ_PER_SEC` in its chat.rs.
 const READ_PER_SEC: f64 = 50.0;
+/// Seconds it waits besides, for reading: half of its `JETT_JOB_TIMEOUT_SECS`. The answer needs the rest.
+const READ_SECS: f64 = 60.0;
 /// Every token read is compared with all before it. By this many, reading takes twice the time in all.
 /// Measured with Spark-X2.5 on an Apple M5: 123,000 tokens took 270 seconds.
 const SLOWS_AFTER: f64 = 50_000.0;
 const NOT_RUNNING: &str =
     "The program that runs the models isn't answering. Run ./start.sh in the jett-node folder.";
+const NO_ROOM: &str = "Another model is answering a call. This one loads when there's room for it.";
 
 pub struct Limits {
     /// Calls answered at the same time. Each needs its own memory.
@@ -68,6 +79,8 @@ struct Entry {
     /// The file is there and its checksum was right.
     have: bool,
     not_before: Instant,
+    /// Calls were running while its speed was tested, so test again when there are none.
+    retest: bool,
 }
 
 pub struct Models {
@@ -76,7 +89,11 @@ pub struct Models {
     http: reqwest::Client,
     downloads: reqwest::Client,
     limits: Limits,
+    /// Has a permit for every call that isn't running.
+    calls: Arc<Semaphore>,
     list: Vec<Entry>,
+    /// llama-server hasn't read the settings since they changed.
+    reload: bool,
     say: watch::Sender<Report>,
 }
 
@@ -92,12 +109,15 @@ fn refusal(m: &ModelFile) -> Option<&'static str> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let named = m.id.starts_with(|c: char| c.is_ascii_alphanumeric());
     let url = reqwest::Url::parse(&m.url);
+    let hex = |c: char| c.is_ascii_hexdigit();
     if !named || m.id.len() > 100 || !m.id.chars().all(plain) {
         Some("Refused: its name could be a path.")
     } else if !url.is_ok_and(|u| u.host_str() == Some("huggingface.co") && from_hugging_face(&u)) {
         Some("Refused: it isn't on huggingface.co.")
     } else if m.context == 0 || m.memory <= m.size {
         Some("Refused: its sizes make no sense.")
+    } else if m.sha256.len() != 64 || !m.sha256.chars().all(hex) {
+        Some("Refused: its checksum makes no sense.") // part of it becomes a file name
     } else {
         None
     }
@@ -119,10 +139,12 @@ fn context_for(m: &ModelFile, l: &Limits) -> Option<u64> {
 }
 
 /// The longest call that is read in time, by a computer that reads a short one at `speed` tokens per
-/// second. Reading n tokens takes n / speed * (1 + n / SLOWS_AFTER), and may take n / READ_PER_SEC.
+/// second. Reading n tokens takes n / speed * (1 + n / SLOWS_AFTER), and may take
+/// READ_SECS + n / READ_PER_SEC. This is the n where the two are the same.
 fn context_in_time(speed: f64) -> u64 {
-    let n = SLOWS_AFTER * (speed / READ_PER_SEC - 1.0);
-    (n as u64 / 1024 * 1024).max(SHORT_CONTEXT)
+    let half = (speed / READ_PER_SEC - 1.0) / 2.0;
+    let n = SLOWS_AFTER * (half + (half * half + READ_SECS * speed / SLOWS_AFTER).sqrt());
+    (n as u64 / 1024 * 1024).max(ANY_SPEED)
 }
 
 fn gb(bytes: u64) -> String {
@@ -163,14 +185,37 @@ async fn free_disk(dir: &Path) -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// Download into `<file>.part`, going on where an earlier try stopped, and check it.
+/// Where a download is kept until it's complete. The name says which version of the model it is.
+fn part_of(m: &ModelFile, file: &Path) -> PathBuf {
+    file.with_extension(format!("{}.part", &m.sha256[..8]))
+}
+
+/// Remove what is left of downloads of other versions of this model.
+fn remove_other_parts(m: &ModelFile, part: &Path) {
+    let dir = fs::read_dir(part.parent().unwrap_or(Path::new(".")));
+    for f in dir.into_iter().flatten().flatten() {
+        let name = f.file_name();
+        let version = name.to_str().and_then(|n| {
+            let n = n.strip_prefix(&m.id)?.strip_prefix('.')?;
+            n.strip_suffix(".part")
+        });
+        // "gguf": from before the name said it
+        let old = version.is_some_and(|v| v == "gguf" || (v.len() == 8 && !v.contains('.')));
+        if old && f.path() != part {
+            let _ = fs::remove_file(f.path());
+        }
+    }
+}
+
+/// Download into a `.part` file, going on where an earlier try stopped, and check it.
 async fn download(
     http: &reqwest::Client,
     m: &ModelFile,
     file: &Path,
     mut percent: impl FnMut(u8),
 ) -> Fine {
-    let part = file.with_extension("gguf.part");
+    let part = part_of(m, file);
+    remove_other_parts(m, &part);
     let disk = |e: std::io::Error| later(format!("Couldn't write the file: {e}"));
     let net = |e: reqwest::Error| soon(format!("The download stopped: {}", e.without_url()));
     let mut have = fs::metadata(&part).map_or(0, |f| f.len());
@@ -190,7 +235,8 @@ async fn download(
         if have > 0 {
             get = get.header("range", format!("bytes={have}-"));
         }
-        let mut r = get.send().await.map_err(net)?;
+        let r = tokio::time::timeout(STALLED, get.send()).await;
+        let mut r = r.map_err(|_| soon("The download stalled."))?.map_err(net)?;
         r = r.error_for_status().map_err(net)?;
         if r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             have = 0; // the whole file again
@@ -227,16 +273,31 @@ async fn download(
 }
 
 /// For talking to llama-server. It turns away calls for any host but localhost, which keeps websites
-/// out, and from a container this computer goes by other names.
+/// out, and from a container this computer goes by other names. A proxy couldn't reach it.
 pub fn local_client() -> reqwest::Client {
     let host = reqwest::header::HeaderValue::from_static("localhost");
     let headers = [(reqwest::header::HOST, host)].into_iter().collect();
     let client = reqwest::Client::builder().default_headers(headers);
-    client.build().unwrap()
+    // llama-server closes a connection after 5 idle seconds, and a call sent just then would fail.
+    let client = client.pool_max_idle_per_host(0);
+    client.no_proxy().build().unwrap()
+}
+
+/// What llama-server's list says about a model. Null: it isn't there.
+fn status<'a>(list: &'a Value, id: &str) -> &'a Value {
+    let all = list["data"].as_array();
+    let m = all.and_then(|all| all.iter().find(|m| m["id"] == *id));
+    m.map_or(&Value::Null, |m| &m["status"])
 }
 
 impl Models {
-    pub fn new(dir: PathBuf, local: String, limits: Limits, say: watch::Sender<Report>) -> Self {
+    pub fn new(
+        dir: PathBuf,
+        local: String,
+        limits: Limits,
+        calls: Arc<Semaphore>,
+        say: watch::Sender<Report>,
+    ) -> Self {
         let redirects = reqwest::redirect::Policy::custom(|a| {
             if a.previous().len() < 10 && from_hugging_face(a.url()) {
                 a.follow()
@@ -251,7 +312,9 @@ impl Models {
             http: local_client(),
             downloads: downloads.connect_timeout(STALLED).build().unwrap(),
             limits,
+            calls,
             list: vec![],
+            reload: true, // an earlier run of this program may have changed them last
             say,
         }
     }
@@ -308,6 +371,7 @@ impl Models {
                 file,
                 have: false,
                 not_before: Instant::now(),
+                retest: false,
             });
         }
     }
@@ -377,15 +441,35 @@ impl Models {
             println!("downloading {} ({})", m.id, gb(m.size));
             self.set(i, State::Downloading);
             let http = self.downloads.clone();
-            let got = download(&http, &m, &file, |percent| {
-                if self.list[i].state.percent != Some(percent) {
-                    self.list[i].state.percent = Some(percent);
-                    self.tell();
-                }
+            // By itself, so that the models that are here are looked after meanwhile.
+            let (seen, mut percent) = watch::channel(0);
+            let mut task = JoinSet::new(); // stops it when dropped
+            task.spawn(async move {
+                let seen = |p| {
+                    seen.send_if_modified(|old| std::mem::replace(old, p) != p);
+                };
+                download(&http, &m, &file, seen).await
             });
-            match got.await {
+            let mut check = interval_at(Instant::now() + CHECK_EVERY, CHECK_EVERY);
+            check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let got = loop {
+                tokio::select! {
+                    Some(got) = task.join_next() => break got.unwrap_or_else(|e| Err(soon(e))),
+                    Ok(()) = percent.changed() => {
+                        self.list[i].state.percent = Some(*percent.borrow_and_update());
+                        self.tell();
+                    }
+                    _ = check.tick() => self.serve().await,
+                }
+            };
+            match got {
                 Ok(()) => {
                     self.list[i].have = true;
+                    // It may still have an earlier version of the file loaded. If not, this fails.
+                    let unload = format!("{}/models/unload?wait=1", self.local);
+                    let id = json!({ "model": self.list[i].file.id });
+                    let post = self.http.post(unload).json(&id);
+                    let _ = post.timeout(Duration::from_secs(60)).send().await;
                     self.serve().await;
                 }
                 Err(p) => self.fail(i, p),
@@ -412,38 +496,63 @@ impl Models {
                 eprintln!("{}: {e}", self.settings().display());
             }
         }
-        let list = self.ask(if changed {
+        self.reload |= changed;
+        let list = self.ask(if self.reload {
             "/models?reload=1"
         } else {
             "/models"
         });
-        let up = list.await.is_ok();
+        let list = list.await;
+        if list.is_ok() {
+            self.reload = false;
+        }
         for i in 0..self.list.len() {
             let e = &self.list[i];
             if !e.have || e.state.context.is_none() {
                 continue;
             }
-            if !up {
+            let Ok(list) = &list else {
                 self.fail(i, soon(NOT_RUNNING));
-            } else if e.state.state != State::Ready && e.not_before <= Instant::now() {
+                continue;
+            };
+            let crashed = status(list, &e.file.id)["failed"] == true;
+            if e.state.state == State::Ready && !crashed {
+                if e.retest && !self.busy() {
+                    self.measure(i).await;
+                    self.tell();
+                }
+            } else if e.not_before <= Instant::now() {
                 self.set(i, State::Starting);
                 match self.load(i).await {
                     Ok(()) => {
-                        let mut context = self.list[i].state.context.unwrap_or(0);
-                        if context > SHORT_CONTEXT {
-                            let speed = self.speed(i).await.unwrap_or(0.0);
-                            context = context.min(context_in_time(speed));
-                            println!("it reads {speed:.0} tokens per second");
-                        }
-                        let e = &mut self.list[i];
-                        e.state.context = Some(context);
-                        println!("{} is ready, for calls up to {context} tokens", e.file.id);
+                        self.measure(i).await;
                         self.set(i, State::Ready);
                     }
                     Err(p) => self.fail(i, p),
                 }
             }
         }
+    }
+
+    /// Whether calls are running.
+    fn busy(&self) -> bool {
+        (self.calls.available_permits() as u64) < self.limits.slots
+    }
+
+    /// Work out the longest call to take for a loaded model.
+    async fn measure(&mut self, i: usize) {
+        let mut context = context_for(&self.list[i].file, &self.limits).unwrap_or(0);
+        if context > ANY_SPEED {
+            let busy = self.busy();
+            let speed = self.speed(i).await.unwrap_or(0.0);
+            self.list[i].retest = busy || self.busy();
+            // calls that run at the same time share it
+            context = context.min(context_in_time(speed / self.limits.slots as f64));
+            println!("it reads {speed:.0} tokens per second");
+        }
+        let e = &mut self.list[i];
+        e.state.context = Some(context);
+        println!("{} is ready, for calls up to {context} tokens", e.file.id);
     }
 
     async fn ask(&self, path: &str) -> Result<Value, reqwest::Error> {
@@ -473,18 +582,19 @@ impl Models {
         let post = post.json(&json!({ "model": id }));
         // An error here can mean that it's loaded already. The list below tells.
         let sent = post.timeout(Duration::from_secs(60)).send().await;
-        sent.map_err(|_| soon(NOT_RUNNING))?;
+        let accepted = sent.map_err(|_| soon(NOT_RUNNING))?.status().is_success();
         let start = Instant::now();
         while start.elapsed() < LOAD_TIMEOUT {
             let list = self.ask("/models").await.map_err(|_| soon(NOT_RUNNING))?;
-            let all = list["data"].as_array();
-            let m = all.and_then(|all| all.iter().find(|m| m["id"] == **id));
-            let status = m.map(|m| &m["status"]);
-            match status.and_then(|s| s["value"].as_str()) {
+            let status = status(&list, id);
+            match status["value"].as_str() {
                 Some("loaded" | "sleeping") => return Ok(()),
-                Some("unloaded") if status.is_some_and(|s| s["failed"] == true) => {
+                Some("unloaded") if !accepted => return Err(soon(NO_ROOM)),
+                Some("unloaded") if status["failed"] == true => {
                     return Err(later("It couldn't be loaded. That's usually too little free memory: close some programs, or pick fewer models."));
                 }
+                // It was loaded, and a call for another model has taken its place since.
+                Some("unloaded") => return Ok(()),
                 None => return Err(soon("The program that runs the models doesn't list it.")),
                 _ => tokio::time::sleep(Duration::from_millis(500)).await,
             }
@@ -514,6 +624,11 @@ mod tests {
     fn only_plain_names_and_hugging_face_are_accepted() {
         let good = "https://huggingface.co/a/b/resolve/c/d.gguf";
         assert_eq!(refusal(&model("spark-x2.5-1.7b", good)), None);
+        for sha in ["", "../../ab", &"é".repeat(32), &"zz".repeat(32)] {
+            let mut m = model("a", good);
+            m.sha256 = sha.into();
+            assert!(refusal(&m).is_some(), "{sha:?}");
+        }
         for id in ["", "../a", "a/b", ".hidden", "a]\nmodel = x", "a b", "-a"] {
             assert!(refusal(&model(id, good)).is_some(), "{id:?}");
         }
@@ -557,9 +672,15 @@ mod tests {
     #[test]
     fn slow_computers_take_shorter_calls() {
         assert!(context_in_time(600.0) > 500_000);
-        assert_eq!(context_in_time(150.0), 99_328);
-        for slow in [0.0, 20.0, 60.0] {
-            assert_eq!(context_in_time(slow), SHORT_CONTEXT);
+        assert_eq!(context_in_time(150.0), 103_424);
+        assert_eq!(context_in_time(60.0), 18_432);
+        for slow in [0.0, 20.0] {
+            assert_eq!(context_in_time(slow), ANY_SPEED);
+        }
+        for speed in [60.0, 150.0, 600.0] {
+            let n = context_in_time(speed) as f64;
+            let reading = n / speed * (1.0 + n / SLOWS_AFTER);
+            assert!(reading <= READ_SECS + n / READ_PER_SEC, "{speed}");
         }
     }
 
@@ -599,14 +720,21 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_download_goes_on_and_a_damaged_one_is_removed() {
         let dir = folder("download");
-        let (file, part) = (dir.join("m.gguf"), dir.join("m.gguf.part"));
+        let file = dir.join("m.gguf");
         let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let (url, sent) = server(body.clone(), 40_000).await;
         let mut m = model("m", &url);
         m.size = body.len() as u64;
-        fs::write(&part, &body).unwrap();
-        m.sha256 = sha256(&part).unwrap();
-        fs::remove_file(&part).unwrap();
+        fs::write(&file, &body).unwrap();
+        m.sha256 = sha256(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let part = part_of(&m, &file);
+        // half of another version isn't continued but removed; another model's stays
+        let other = [dir.join("m.gguf.part"), dir.join("m.12345678.part")];
+        let stays = dir.join("m.1.12345678.part");
+        for f in other.iter().chain([&stays]) {
+            fs::write(f, "old").unwrap();
+        }
 
         let http = reqwest::Client::new();
         let mut seen = vec![];
@@ -617,12 +745,14 @@ mod tests {
         }
         assert!(download(&http, &m, &file, |p| seen.push(p)).await.is_ok());
         assert_eq!(fs::read(&file).unwrap(), body);
-        assert!(!part.exists());
+        assert!(!part.exists() && stays.exists());
+        assert!(!other.iter().any(|f| f.exists()));
         assert_eq!(sent.load(SeqCst), m.size, "nothing was sent twice");
         assert!(seen.is_sorted() && seen.last() == Some(&100));
 
         // the wrong file: it's gone, and the good one stays
         m.sha256 = "00".repeat(32);
+        let part = part_of(&m, &file);
         fs::write(&part, vec![0; body.len()]).unwrap();
         let e = download(&http, &m, &file, |_| ()).await.err().unwrap();
         assert!(!e.soon && e.why.contains("damaged"));
@@ -648,6 +778,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_are_read_again_until_it_works() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", l.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut asked = vec![];
+            for answer in ["503 Busy", "200 OK", "200 OK"] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                asked.push(head.split(' ').nth(1).unwrap().to_string());
+                let r = format!(
+                    "HTTP/1.1 {answer}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                );
+                s.write_all(r.as_bytes()).await.unwrap();
+            }
+            asked
+        });
+        let dir = std::env::temp_dir().join(format!("jett-reload-{}", std::process::id()));
+        let limits = Limits {
+            slots: 1,
+            context: 1,
+            memory: 1,
+        };
+        let calls = Arc::new(Semaphore::new(1));
+        let say = watch::channel(Report::default()).0;
+        let mut m = Models::new(dir.clone(), local, limits, calls, say);
+        for _ in 0..3 {
+            m.serve().await;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let again = "/models?reload=1";
+        assert_eq!(server.await.unwrap(), [again, again, "/models"]);
+    }
+
+    #[tokio::test]
+    async fn every_call_to_the_model_server_gets_its_own_connection() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        // Answers once per connection, and leaves it open.
+        tokio::spawn(async move {
+            let mut open = vec![];
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await.unwrap();
+                let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                s.write_all(ok.as_bytes()).await.unwrap();
+                open.push(s);
+            }
+        });
+        let http = local_client();
+        for _ in 0..2 {
+            let get = http.get(&url).timeout(Duration::from_secs(2));
+            assert_eq!(get.send().await.unwrap().text().await.unwrap(), "ok");
+        }
+    }
+
+    #[tokio::test]
     async fn downloads_dont_follow_a_redirect_elsewhere() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", l.local_addr().unwrap());
@@ -667,6 +855,7 @@ mod tests {
             PathBuf::new(),
             String::new(),
             limits,
+            Arc::new(Semaphore::new(1)),
             watch::channel(Report::default()).0,
         );
         let e = m.downloads.get(url).send().await.err().unwrap();

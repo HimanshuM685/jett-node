@@ -73,13 +73,14 @@ async fn main() {
         context: cfg.context,
         memory: cfg.memory,
     };
-    // Downloads and models outlive a connection to the coordinator.
+    let sem = Arc::new(Semaphore::new(cfg.capacity)); // one permit per call
+                                                      // Downloads and models outlive a connection to the coordinator.
     let (pick, picked) = watch::channel(None);
     let (say, said) = watch::channel(Report::default());
-    let models = Models::new(cfg.dir.clone(), cfg.local.clone(), limits, say);
+    let models = Models::new(cfg.dir.clone(), cfg.local.clone(), limits, sem.clone(), say);
     tokio::spawn(models.run(picked));
     loop {
-        if let Err(e) = run(&cfg, &http, &pick, &said).await {
+        if let Err(e) = run(&cfg, &http, &sem, &pick, &said).await {
             eprintln!("disconnected: {e}");
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -129,6 +130,7 @@ fn config() -> Result<Cfg, String> {
 async fn run(
     cfg: &Cfg,
     http: &reqwest::Client,
+    sem: &Arc<Semaphore>,
     pick: &watch::Sender<Option<Vec<ModelFile>>>,
     said: &watch::Receiver<Report>,
 ) -> Result<(), Box<dyn Error>> {
@@ -138,7 +140,9 @@ async fn run(
         HeaderValue::from_str(&format!("Bearer {}", cfg.token))?,
     );
     // A refused token or a missing payout address comes back as an HTTP error with a reason.
-    let (ws, _) = connect_async(req).await.map_err(|e| -> Box<dyn Error> {
+    let connecting = tokio::time::timeout(SILENCE, connect_async(req)).await;
+    let connecting = connecting.map_err(|_| "no answer for a minute")?;
+    let (ws, _) = connecting.map_err(|e| -> Box<dyn Error> {
         match e {
             tokio_tungstenite::tungstenite::Error::Http(r) => {
                 let body = r.body().as_deref().unwrap_or_default();
@@ -175,7 +179,6 @@ async fn run(
             }
         }
     });
-    let sem = Arc::new(Semaphore::new(cfg.capacity));
     let tasks: Arc<Mutex<HashMap<String, AbortHandle>>> = Default::default();
 
     let result = async {
@@ -265,15 +268,30 @@ fn ready(r: &Report) -> Vec<String> {
     ready.map(|m| m.id.clone()).collect()
 }
 
-/// Refuse a model this node did not offer, and drop every field not in `ALLOWED_FIELDS`.
+/// Refuse a model this node did not offer and anything but text, and drop every field not in
+/// `ALLOWED_FIELDS`.
 fn restrict(body: &mut Value, offered: &[String]) -> Result<(), &'static str> {
     let obj = body.as_object_mut().ok_or("body must be a JSON object")?;
     let model = obj.get("model").and_then(Value::as_str);
     if !model.is_some_and(|m| offered.iter().any(|o| o == m)) {
         return Err("this node does not offer that model");
     }
+    let messages = obj.get("messages").and_then(Value::as_array);
+    if !messages.is_some_and(|m| m.iter().all(text_only)) {
+        return Err("messages must be an array, with only text in it");
+    }
     obj.retain(|k, _| ALLOWED_FIELDS.contains(&k.as_str()));
     Ok(())
+}
+
+/// Whether a message carries only text. A model server may fetch the URL in an `image_url` part, which
+/// would let callers reach this computer's network. The coordinator checks the same.
+fn text_only(message: &Value) -> bool {
+    match message.get("content") {
+        None | Some(Value::Null | Value::String(_)) => true, // null: an assistant's tool calls
+        Some(Value::Array(parts)) => parts.iter().all(|p| p["type"] == "text"),
+        Some(_) => false,
+    }
 }
 
 /// Serialize a result. An oversized one would make the coordinator drop this node, so fail it.
@@ -331,12 +349,32 @@ mod tests {
         let want = json!({"model": "a", "messages": [], "max_tokens": 5, "stream": false});
         assert_eq!(job, want);
         for mut bad in [
-            json!({"model": "b"}),
-            json!({"model": 1}),
-            json!({}),
+            json!({"model": "b", "messages": []}),
+            json!({"model": 1, "messages": []}),
+            json!({"messages": []}),
+            json!({"model": "a"}),
+            json!({"model": "a", "messages": "hi"}),
             json!([]),
         ] {
             assert!(restrict(&mut bad, &offered).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn only_text_reaches_the_model_server() {
+        let offered = ["a".to_string()];
+        let try_content = |content: Value| {
+            let first = json!({"role": "system", "content": "s"});
+            let messages = json!([first, {"role": "user", "content": content}]);
+            restrict(&mut json!({"model": "a", "messages": messages}), &offered).is_ok()
+        };
+        let text = json!({"type": "text", "text": "hi"});
+        let image = json!({"type": "image_url", "image_url": {"url": "http://192.168.0.1/"}});
+        for ok in [json!("hi"), json!(null), json!([text])] {
+            assert!(try_content(ok.clone()), "{ok}");
+        }
+        let audio = json!([{"type": "input_audio"}]);
+        for bad in [json!([text, image]), audio, json!(["hi"]), image.clone()] {
+            assert!(!try_content(bad.clone()), "{bad}");
         }
     }
     #[test]

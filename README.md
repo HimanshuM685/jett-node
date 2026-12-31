@@ -38,7 +38,7 @@ If you're updating from a version that had `JETT_MODELS` in `.env`: that setting
 |---|---|
 | See what's running | `docker compose ps -a` |
 | See what it's doing | `docker compose logs -f node` |
-| See what your own llama.cpp says | `tail -f models/llama.log` |
+| See what your own llama.cpp says | `tail -f .llama/llama.log` |
 | Stop | `./start.sh stop` |
 
 A model you switch off stays in `models/`, so that switching it on again is quick. Delete its file to free the disk.
@@ -58,9 +58,11 @@ They go in `.env`, without quotes. After a change, run `./start.sh`.
 Memory grows with the length of a call. For each model, the node works out how long a call fits in this computer's memory, tells Jett, and only gets calls up to that length.
 
 - On the processor it takes at most 32,768 tokens, and uses up to three quarters of the memory Docker has.
-- On a graphics chip it uses that chip's memory less 1 GB. After loading a model it times how fast a short text is read, and works out how long a text it can read before Jett stops waiting.
+- On a graphics chip it uses that chip's memory less 1 GB.
 
-Models that don't fit in memory together take turns, so each switch costs a few seconds of loading.
+After loading a model it times how fast a short text is read, and works out how long a text it can read before Jett stops waiting. A slow computer gets shorter calls.
+
+On the processor, one model is loaded at a time. On a graphics chip, models that don't fit in its memory together take turns. Each switch costs a few seconds of loading.
 
 ## When something goes wrong
 
@@ -72,7 +74,7 @@ The Contributing page says what's wrong with a model. For the rest:
 | `coordinator refused the node: HTTP 401` | The token is wrong or was removed. Add the computer again on the site. |
 | `coordinator refused the node: HTTP 403` | Your account's wallet isn't ready. Open the dashboard and click **Try again** under Wallet. |
 | `disconnected` again and again | Jett is down, or `JETT_COORDINATOR` is missing `/node`. It keeps trying every 3 seconds. |
-| `The program that runs the models isn't answering` | Run `./start.sh`. If it stays, look in `models/llama.log`, or `docker compose logs llama` if Docker brought llama.cpp. |
+| `The program that runs the models isn't answering` | Run `./start.sh`. If it stays, look in `.llama/llama.log`, or `docker compose logs llama` if Docker brought llama.cpp. |
 | `Not enough memory` or `It couldn't be loaded` | Pick a smaller model, close other programs, or give Docker more memory. |
 
 ## How it works

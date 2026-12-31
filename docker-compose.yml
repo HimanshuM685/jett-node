@@ -23,12 +23,12 @@ services:
     build: .
     restart: unless-stopped
     init: true
-    user: ${JETT_USER:-0:0}     # who owns ./models; start.sh sets it to you
+    user: ${JETT_USER:-0:0}     # start.sh sets it to you. If not, scripts/node.sh gives up root itself
     environment:
       JETT_COORDINATOR: ${JETT_COORDINATOR:?set it in .env}
       JETT_NODE_TOKEN: ${JETT_NODE_TOKEN:?set it in .env}
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
-      JETT_LOCAL: ${JETT_LOCAL:-http://llama:8417}
+      JETT_LOCAL: http://llama:8417 # start.sh changes it if you have llama.cpp
       JETT_CONTEXT: ${JETT_CONTEXT:-}
       JETT_MEMORY_MB: ${JETT_MEMORY_MB:-}
     volumes:
