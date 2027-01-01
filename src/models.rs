@@ -33,12 +33,13 @@ const MIN_CONTEXT: u64 = 2048;
 const TEMPLATE_TOKENS: u64 = 256;
 /// The longest call to take on a processor.
 pub const SHORT_CONTEXT: u64 = 32_768;
-/// Calls up to this long are taken however slowly the computer reads: they are mostly answer.
-const ANY_SPEED: u64 = 4096;
+/// Calls up to this long are taken however slowly the computer reads: a chat needs the room, and only
+/// its new part is read each time.
+const ANY_SPEED: u64 = 8192;
 /// How many tokens the test reads.
 const TEST_TOKENS: usize = 4096;
 /// The coordinator waits one second per this many tokens: `READ_PER_SEC` in its chat.rs.
-const READ_PER_SEC: f64 = 50.0;
+const READ_PER_SEC: f64 = 25.0;
 /// Seconds it waits besides, for reading: half of its `JETT_JOB_TIMEOUT_SECS`. The answer needs the rest.
 const READ_SECS: f64 = 60.0;
 /// Every token read is compared with all before it. By this many, reading takes twice the time in all.
@@ -672,12 +673,13 @@ mod tests {
     #[test]
     fn slow_computers_take_shorter_calls() {
         assert!(context_in_time(600.0) > 500_000);
-        assert_eq!(context_in_time(150.0), 103_424);
-        assert_eq!(context_in_time(60.0), 18_432);
-        for slow in [0.0, 20.0] {
+        assert!(context_in_time(150.0) > 200_000);
+        assert_eq!(context_in_time(60.0), 71_680);
+        assert_eq!(context_in_time(33.0), 20_480);
+        for slow in [0.0, 15.0] {
             assert_eq!(context_in_time(slow), ANY_SPEED);
         }
-        for speed in [60.0, 150.0, 600.0] {
+        for speed in [33.0, 60.0, 150.0, 600.0] {
             let n = context_in_time(speed) as f64;
             let reading = n / speed * (1.0 + n / SLOWS_AFTER);
             assert!(reading <= READ_SECS + n / READ_PER_SEC, "{speed}");
