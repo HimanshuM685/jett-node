@@ -33,17 +33,17 @@ const MIN_CONTEXT: u64 = 2048;
 const TEMPLATE_TOKENS: u64 = 256;
 /// The longest call to take on a processor.
 pub const SHORT_CONTEXT: u64 = 32_768;
-/// Calls up to this long are taken however slowly the computer reads: a chat needs the room, and only
-/// its new part is read each time.
-const ANY_SPEED: u64 = 8192;
-/// How many tokens the test reads.
-const TEST_TOKENS: usize = 4096;
+/// Calls up to this long are taken however slowly the computer reads: they are mostly answer.
+const ANY_SPEED: u64 = 4096;
+/// How many tokens the tests read: a short text and a longer one, to see how much reading slows down.
+const TEST_TOKENS: [usize; 2] = [1024, 4096];
 /// The coordinator waits one second per this many tokens: `READ_PER_SEC` in its chat.rs.
 const READ_PER_SEC: f64 = 25.0;
 /// Seconds it waits besides, for reading: half of its `JETT_JOB_TIMEOUT_SECS`. The answer needs the rest.
 const READ_SECS: f64 = 60.0;
-/// Every token read is compared with all before it. By this many, reading takes twice the time in all.
-/// Measured with Spark-X2.5 on an Apple M5: 123,000 tokens took 270 seconds.
+/// Every token read is compared with all before it. By this many, reading takes twice the time in all,
+/// or sooner: it was 50,000 with Spark-X2.5 on an Apple M5's graphics chip, and 5,400 with Llama 3.2 1B on
+/// its processor. So it's measured, and this is the most to believe.
 const SLOWS_AFTER: f64 = 50_000.0;
 const NOT_RUNNING: &str =
     "The program that runs the models isn't answering. Run ./start.sh in the jett-node folder.";
@@ -139,12 +139,15 @@ fn context_for(m: &ModelFile, l: &Limits) -> Option<u64> {
     (context >= MIN_CONTEXT.min(m.context)).then_some(context)
 }
 
-/// The longest call that is read in time, by a computer that reads a short one at `speed` tokens per
-/// second. Reading n tokens takes n / speed * (1 + n / SLOWS_AFTER), and may take
+/// The longest call that is read in time, by a computer that took `short` and `long` to read two texts:
+/// each is how many tokens, and seconds. Reading n tokens takes n * (each + more * n), and may take
 /// READ_SECS + n / READ_PER_SEC. This is the n where the two are the same.
-fn context_in_time(speed: f64) -> u64 {
-    let half = (speed / READ_PER_SEC - 1.0) / 2.0;
-    let n = SLOWS_AFTER * (half + (half * half + READ_SECS * speed / SLOWS_AFTER).sqrt());
+fn context_in_time(short: (f64, f64), long: (f64, f64)) -> u64 {
+    let (fast, slow) = (short.1 / short.0, long.1 / long.0); // seconds per token
+    let more = ((slow - fast) / (long.0 - short.0)).max(slow / (SLOWS_AFTER + long.0));
+    let each = slow - more * long.0;
+    let half = (1.0 / READ_PER_SEC - each) / (2.0 * more);
+    let n = half + (half * half + READ_SECS / more).sqrt();
     (n as u64 / 1024 * 1024).max(ANY_SPEED)
 }
 
@@ -545,11 +548,23 @@ impl Models {
         let mut context = context_for(&self.list[i].file, &self.limits).unwrap_or(0);
         if context > ANY_SPEED {
             let busy = self.busy();
-            let speed = self.speed(i).await.unwrap_or(0.0);
+            let [short, long] = TEST_TOKENS;
+            let short = self.read(i, short).await;
+            let long = match short {
+                Some(_) => self.read(i, long).await,
+                None => None,
+            };
             self.list[i].retest = busy || self.busy();
-            // calls that run at the same time share it
-            context = context.min(context_in_time(speed / self.limits.slots as f64));
-            println!("it reads {speed:.0} tokens per second");
+            let in_time = match (short, long) {
+                (Some(short), Some(long)) => {
+                    println!("it reads {:.0} tokens per second", long.0 / long.1);
+                    // calls that run at the same time share its speed
+                    let shared = |(n, secs)| (n, secs * self.limits.slots as f64);
+                    context_in_time(shared(short), shared(long))
+                }
+                _ => ANY_SPEED, // too slow to finish the test
+            };
+            context = context.min(in_time);
         }
         let e = &mut self.list[i];
         e.state.context = Some(context);
@@ -562,18 +577,19 @@ impl Models {
         r.error_for_status()?.json().await
     }
 
-    /// How many tokens per second a loaded model reads.
-    async fn speed(&self, i: usize) -> Option<f64> {
+    /// Have a loaded model read about `n` tokens. Returns how many it was, and the seconds it took.
+    async fn read(&self, i: usize, n: usize) -> Option<(f64, f64)> {
         let call = json!({
             "model": self.list[i].file.id, "max_tokens": 1, "cache_prompt": false,
-            "messages": [{ "role": "user", "content": "word ".repeat(TEST_TOKENS) }],
+            "messages": [{ "role": "user", "content": "word ".repeat(n) }],
         });
         let post = self
             .http
             .post(format!("{}/v1/chat/completions", self.local));
-        let post = post.timeout(Duration::from_secs(120)).json(&call);
+        let post = post.timeout(Duration::from_secs(240)).json(&call);
         let answer: Value = post.send().await.ok()?.json().await.ok()?;
-        answer["timings"]["prompt_per_second"].as_f64()
+        let t = &answer["timings"];
+        Some((t["prompt_n"].as_f64()?, t["prompt_ms"].as_f64()? / 1000.0))
     }
 
     /// Load a model once, so that a computer that can't run it says so before it gets any calls.
@@ -672,18 +688,24 @@ mod tests {
 
     #[test]
     fn slow_computers_take_shorter_calls() {
-        assert!(context_in_time(600.0) > 500_000);
-        assert!(context_in_time(150.0) > 200_000);
-        assert_eq!(context_in_time(60.0), 71_680);
-        assert_eq!(context_in_time(33.0), 20_480);
-        for slow in [0.0, 15.0] {
-            assert_eq!(context_in_time(slow), ANY_SPEED);
+        // a computer that reads `speed` tokens per second at first, and half as many by `slows`
+        let secs = |n: f64, speed: f64, slows: f64| n / speed * (1.0 + n / slows);
+        let context = |speed, slows| {
+            let [short, long] = TEST_TOKENS.map(|n| (n as f64, secs(n as f64, speed, slows)));
+            context_in_time(short, long)
+        };
+        assert!(context(600.0, SLOWS_AFTER) > 500_000);
+        assert_eq!(context(60.0, SLOWS_AFTER), 71_680);
+        assert_eq!(context(33.0, SLOWS_AFTER), 20_480);
+        assert_eq!(context(71.2, 5400.0), 11_264); // Llama 3.2 1B on a processor
+        assert_eq!(context(18.0, SLOWS_AFTER), ANY_SPEED);
+        for (speed, slows) in [(33.0, SLOWS_AFTER), (60.0, SLOWS_AFTER), (71.2, 5400.0)] {
+            let n = context(speed, slows) as f64;
+            let may = READ_SECS + n / READ_PER_SEC;
+            assert!(secs(n, speed, slows) <= may, "{speed}");
         }
-        for speed in [33.0, 60.0, 150.0, 600.0] {
-            let n = context_in_time(speed) as f64;
-            let reading = n / speed * (1.0 + n / SLOWS_AFTER);
-            assert!(reading <= READ_SECS + n / READ_PER_SEC, "{speed}");
-        }
+        // the short text took longer for each token, as on a graphics chip that has to wake up
+        assert!(context_in_time((1024.0, 1.0), (4096.0, 2.0)) > 500_000);
     }
 
     /// Serves `body` like Hugging Face does, but hangs up after `cut` bytes of an answer.
