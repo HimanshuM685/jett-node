@@ -60,7 +60,7 @@ Memory grows with the length of a call. For each model, the node works out how l
 - On the processor it takes at most 32,768 tokens, and uses up to three quarters of the memory Docker has.
 - On a graphics chip it uses that chip's memory less 1 GB.
 
-After loading a model it times how fast a short text is read, and works out how long a text it can read before Jett stops waiting. A slow computer gets shorter calls.
+After loading a model it times how fast a short and a longer text are read, and works out how long a text it can read before Jett stops waiting. A slow computer gets shorter calls.
 
 On the processor, one model is loaded at a time. On a graphics chip, models that don't fit in its memory together take turns. Each switch costs a few seconds of loading.
 
